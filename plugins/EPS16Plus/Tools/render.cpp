@@ -1,0 +1,55 @@
+// render <dir> <spp> <scale>: path-traces scene.txt; writes key0..3.raw (RGBA float->8 bit), id.raw, proj.txt
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+struct V { float x=0,y=0,z=0; }; static V operator+(V a,V b){return{a.x+b.x,a.y+b.y,a.z+b.z};} static V operator-(V a,V b){return{a.x-b.x,a.y-b.y,a.z-b.z};} static V operator*(V a,float s){return{a.x*s,a.y*s,a.z*s};} static V operator*(V a,V b){return{a.x*b.x,a.y*b.y,a.z*b.z};}
+static float dot(V a,V b){return a.x*b.x+a.y*b.y+a.z*b.z;} static V cross(V a,V b){return{a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};} static V norm(V a){return a*(1/std::sqrt(dot(a,a)));}
+struct Mat { V col; float rough, spec, metal; V emit; };
+struct Obj { std::string name,kind,mat; int id; V c,h; float r,tilt,py,pz,ca,sa; V lo,hi; Mat m; };
+static V rotX(V p,float c,float s){ return {p.x,p.y*c-p.z*s,p.y*s+p.z*c}; }
+static V toLocal(const Obj&o,V p){ p.y-=o.py;p.z-=o.pz; p=rotX(p,o.ca,o.sa); p.y+=o.py;p.z+=o.pz; return p-o.c; }   // inverse of the lift
+static V dirLocal(const Obj&o,V d){ return rotX(d,o.ca,o.sa);} static V dirWorld(const Obj&o,V d){ return rotX(d,o.ca,-o.sa);}
+static V toWorld(const Obj&o,V p){ p=p+o.c; p.y-=o.py;p.z-=o.pz; p=rotX(p,o.ca,-o.sa); p.y+=o.py;p.z+=o.pz; return p; }
+static float sdf(const Obj&o,V p){
+  if(o.kind=="cyl"){ float ang=std::atan2(p.z,p.y), rr=std::sqrt(p.y*p.y+p.z*p.z)-0.05f*std::max(0.f,std::cos(ang*34)); float dx=std::fabs(p.x)-o.h.x+o.r, dr=rr-o.h.y+o.r; float a=std::max(dx,0.f),b=std::max(dr,0.f); return (std::sqrt(a*a+b*b)+std::min(std::max(dx,dr),0.f)-o.r)*0.8f; }
+  V q{std::fabs(p.x)-o.h.x+o.r,std::fabs(p.y)-o.h.y+o.r,std::fabs(p.z)-o.h.z+o.r}; V m{std::max(q.x,0.f),std::max(q.y,0.f),std::max(q.z,0.f)}; return std::sqrt(dot(m,m))+std::min(std::max(q.x,std::max(q.y,q.z)),0.f)-o.r; }
+static std::vector<Obj> ob; struct Node{V lo,hi;int a,b,n;}; static std::vector<Node> nd; static std::vector<int> idx; static std::vector<uint8_t> tex; static int TW,TH;
+static int build(int s,int e){ Node n; n.lo={1e9f,1e9f,1e9f}; n.hi={-1e9f,-1e9f,-1e9f}; for(int i=s;i<e;++i){auto&o=ob[idx[i]]; n.lo={std::min(n.lo.x,o.lo.x),std::min(n.lo.y,o.lo.y),std::min(n.lo.z,o.lo.z)}; n.hi={std::max(n.hi.x,o.hi.x),std::max(n.hi.y,o.hi.y),std::max(n.hi.z,o.hi.z)};} int me=(int)nd.size(); nd.push_back(n); if(e-s<=2){nd[me].a=s;nd[me].b=0;nd[me].n=e-s;return me;} V d=n.hi-n.lo; int ax=d.x>d.y&&d.x>d.z?0:d.z>d.y?2:1; auto k=[&](int i){V c=ob[i].lo+ob[i].hi; return ax==0?c.x:ax==1?c.y:c.z;}; int m=(s+e)/2; std::nth_element(idx.begin()+s,idx.begin()+m,idx.begin()+e,[&](int a,int b){return k(a)<k(b);}); int a=build(s,m),b=build(m,e); nd[me].a=a;nd[me].b=b;nd[me].n=0; return me; }
+static bool slab(V lo,V hi,V o,V inv,float tmax,float&t0,float&t1){ float a=(lo.x-o.x)*inv.x,b=(hi.x-o.x)*inv.x; t0=std::min(a,b);t1=std::max(a,b); a=(lo.y-o.y)*inv.y;b=(hi.y-o.y)*inv.y; t0=std::max(t0,std::min(a,b));t1=std::min(t1,std::max(a,b)); a=(lo.z-o.z)*inv.z;b=(hi.z-o.z)*inv.z; t0=std::max(t0,std::min(a,b));t1=std::min(t1,std::max(a,b)); t0=std::max(t0,0.f); return t0<=t1&&t0<tmax; }
+static int trace(V o,V d,float&best,bool any=false){ V inv{1/(std::fabs(d.x)<1e-8f?1e-8f:d.x),1/(std::fabs(d.y)<1e-8f?1e-8f:d.y),1/(std::fabs(d.z)<1e-8f?1e-8f:d.z)}; int st[64],sp=0,hit=-1; st[sp++]=0; float a,b; while(sp){ auto&n=nd[st[--sp]]; if(!slab(n.lo,n.hi,o,inv,best,a,b))continue; if(n.n==0){st[sp++]=n.a;st[sp++]=n.b;continue;} for(int i=0;i<n.n;++i){ int k=idx[n.a+i]; auto&q=ob[k]; if(!slab(q.lo,q.hi,o,inv,best,a,b))continue; V lo=toLocal(q,o),ld=dirLocal(q,d); float t=a; for(int s=0;s<60&&t<=b&&t<best;++s){ float e=sdf(q,lo+ld*t); if(e<0.0012f){ best=t;hit=k; break;} t+=std::max(e,0.0012f);} if(any&&hit>=0)return hit; } } return hit; }
+struct Rng{uint32_t s; float f(){ s^=s<<13;s^=s>>17;s^=s<<5; return (s>>8)*(1.f/16777216.f);} };
+static V env(V d){ // dim studio: big soft light overhead, strip lights left and right, warm floor bounce
+  float up=std::max(0.f,d.y); V c{.045f,.05f,.058f}; c=c+V{.10f,.11f,.125f}*up; float az=std::atan2(d.x,d.z); auto box=[&](float a0,float w,float e0,float h){ float x=(az-a0)/w,y=(std::asin(std::clamp(d.y,-1.f,1.f))-e0)/h; float k=std::max(std::fabs(x),std::fabs(y)); return k<1?1.f:std::max(0.f,1-(k-1)*6); };
+  c=c+V{2.6f,2.7f,2.85f}*box(0.f,.75f,1.0f,.16f); c=c+V{1.9f,1.55f,1.1f}*box(-1.35f,.10f,.55f,.5f); c=c+V{1.9f,1.55f,1.1f}*box(1.35f,.10f,.55f,.5f); if(d.z<0) c=c+V{.85f,.88f,.95f}*(-d.z*std::max(0.f,1-std::fabs(d.y-.15f)*1.6f)); return c; }
+static V albedo(const Obj&o,V l,Mat&m){ V c=m.col; if(o.name=="panel"&&l.y>o.h.y-.05f){ float u=(l.x+53.4f)*40, v=(20.6f-(l.z+o.h.z-0.1f))*40; int x=(int)u,y=(int)v; if(x>=0&&y>=0&&x<TW-1&&y<TH-1){ float fx=u-x,fy=v-y; float q[4]{}; for(int k=0;k<4;++k){ auto g=[&](int a,int b){return tex[(size_t)((b*TW+a)*4+k)]/255.f;}; q[k]=(g(x,y)*(1-fx)+g(x+1,y)*fx)*(1-fy)+(g(x,y+1)*(1-fx)+g(x+1,y+1)*fx)*fy; } c=c*(1-q[3])+V{q[0]*q[0],q[1]*q[1],q[2]*q[2]}*q[3]*.85f; } } return c; }
+int main(int argc,char**argv){ std::string dir=argv[1]; int spp=atoi(argv[2]); float scale=(float)atof(argv[3]); int only=argc>4?atoi(argv[4]):-1; TW=4272;TH=824; { std::ifstream f(dir+"/tex.raw",std::ios::binary); tex.assign(std::istreambuf_iterator<char>(f),{}); if((int)tex.size()!=TW*TH*4){printf("tex %zu\n",tex.size());return 1;} }
+ std::vector<Obj> base; { std::ifstream f(dir+"/scene.txt"); std::string ln; while(std::getline(f,ln)){ std::istringstream s(ln); Obj o; s>>o.name>>o.id>>o.kind>>o.c.x>>o.c.y>>o.c.z>>o.h.x>>o.h.y>>o.h.z>>o.r>>o.tilt>>o.py>>o.pz>>o.mat; auto&m=o.m; const std::string&k=o.mat; m={{.03f,.032f,.036f},.38f,.04f,0,{0,0,0}};
+   if(k=="case")m={{.019f,.020f,.024f},.40f,.045f,0,{}}; if(k=="panel")m={{.0165f,.0175f,.021f},.42f,.045f,0,{}}; if(k=="dark")m={{.010f,.010f,.012f},.6f,.03f,0,{}}; if(k=="glow")m={{0,0,0},1,0,0,{1.2f,14.f,17.f}}; if(k.rfind("white",0)==0)m={{.88f,.87f,.84f},.16f,.045f,0,{}}; if(k=="black")m={{.012f,.012f,.013f},.14f,.05f,0,{}}; if(k=="wheel")m={{.02f,.02f,.022f},.4f,.04f,0,{}}; if(k=="btn")m={{.075f,.08f,.09f},.4f,.045f,0,{}}; if(k=="btnlite")m={{.16f,.165f,.175f},.4f,.045f,0,{}}; if(k=="btnred")m={{.42f,.03f,.03f},.35f,.045f,0,{}}; if(k=="btngreen")m={{.03f,.34f,.09f},.35f,.045f,0,{}}; if(k=="vfd")m={{.004f,.012f,.008f},.12f,.05f,0,{}};
+   base.push_back(o);} }
+ const float th=32*3.14159265f/180, D=150; V dir3{0,-std::sin(th),std::cos(th)}, up{0,std::cos(th),std::sin(th)}; V cam=dir3*(-D); const float foc=1206*D/108, oy=637; const int Y0=412; int W=(int)(1280*scale),H=(int)(300*scale);
+ auto proj=[&](V p){ V q=p-cam; float a=dot(q,dir3); return V{640+q.x/a*foc, oy-dot(q,up)/a*foc,a}; };
+ { std::ofstream f(dir+"/proj.txt"); for(auto o:base){ o.ca=std::cos(o.tilt*3.14159265f/180);o.sa=-std::sin(o.tilt*3.14159265f/180); /* local +z goes up with tilt */ o.sa=std::sin(o.tilt*3.14159265f/180); f<<o.name<<' '<<o.id; for(auto c:{V{-1,1,1},V{1,1,1},V{1,1,-1},V{-1,1,-1}}){ V p=proj(toWorld(o,{c.x*o.h.x,o.h.y,c.z*o.h.z})); f<<' '<<p.x<<' '<<p.y; } f<<'\n'; } }
+ V L[2][3]={{{-45,95,-35},{90,0,0},{0,18,34}},{{-70,60,60},{140,0,0},{0,14,-10}}}; V Lc[2]={{7.0f,7.1f,7.3f},{2.6f,2.5f,2.4f}};
+ for(int ver=0;ver<4;++ver){ if(only>=0&&only!=ver)continue; const int yA=ver?(int)(118*scale):0,yB=ver?(int)(248*scale):H; if(ver)spp=std::min(spp,110); ob=base; for(auto&o:ob){ float t=o.tilt; if(ver==1&&o.mat=="white0")t=-2.1f; if(ver==2&&o.mat=="white1")t=-2.1f; if(ver==3&&o.mat=="black"&&o.id>0&&o.id<62)t=-2.0f; if(t<0) { t=-t*-1; } o.ca=std::cos(t*3.14159265f/180);o.sa=std::sin(t*3.14159265f/180); o.lo={1e9f,1e9f,1e9f};o.hi={-1e9f,-1e9f,-1e9f}; for(int k=0;k<8;++k){ V p=toWorld(o,{(k&1?1:-1)*o.h.x,(k&2?1:-1)*o.h.y,(k&4?1:-1)*o.h.z}); o.lo={std::min(o.lo.x,p.x),std::min(o.lo.y,p.y),std::min(o.lo.z,p.z)};o.hi={std::max(o.hi.x,p.x),std::max(o.hi.y,p.y),std::max(o.hi.z,p.z)}; } }
+  idx.resize(ob.size()); for(size_t i=0;i<idx.size();++i)idx[i]=(int)i; nd.clear(); build(0,(int)ob.size()); if(ver==0) for(auto&o:ob) if(o.name=="k36"||o.name=="k96"||o.name=="base"){}
+  std::vector<uint8_t> img((size_t)W*H*4),ids((size_t)W*H);
+  #pragma omp parallel for schedule(dynamic,4)
+  for(int y=yA;y<yB;++y)for(int x=0;x<W;++x){ Rng r{(uint32_t)(y*W+x)*2654435761u+977u+ver*7u}; for(int i=0;i<4;++i)r.f(); V sum; float al=0; int id0=0;
+   for(int s=0;s<spp;++s){ float px=(x+(s?r.f():.5f))/scale, py=(y+(s?r.f():.5f))/scale+Y0; V d=norm(dir3*foc+V{px-640,0,0}+up*(oy-py)); V o=cam,thr{1,1,1},col; bool first=true,spec=true;
+    for(int b=0;b<4;++b){ float t=1e9f; int h=trace(o,d,t); if(h<0){ if(!first) col=col+thr*(spec?env(d):env(d)); break; } auto&q=ob[h]; if(first){al+=1; if(s==0)id0=q.id;} first=false; Mat m=q.m; if(m.emit.y>0){ if(b==0||true) col=col+thr*m.emit*(b==0?.11f:.55f); break; }
+     V p=o+d*t, l=toLocal(q,p); const float e=.004f; float s0=sdf(q,l); V n=norm(V{sdf(q,{l.x+e,l.y,l.z})-s0,sdf(q,{l.x,l.y+e,l.z})-s0,sdf(q,{l.x,l.y,l.z+e})-s0}); m.col=albedo(q,l,m); n=dirWorld(q,n); if(q.mat=="case"||q.mat=="panel"){ uint32_t hh=(uint32_t)(int)std::floor(p.x*28)*73856093u^(uint32_t)(int)std::floor(p.y*28)*19349663u^(uint32_t)(int)std::floor(p.z*28)*83492791u; hh=(hh^(hh>>13))*1274126177u; n=norm(n+V{(hh&255)/255.f-.5f,0,((hh>>8)&255)/255.f-.5f}*.06f); } if(dot(n,d)>0)n=n*-1.f; p=p+n*.006f;
+     float fr=m.spec+(1-m.spec)*std::pow(std::clamp(1+dot(n,d),0.f,1.f),5.f)*(1-m.rough); 
+     for(int k=0;k<2;++k){ V lp=L[k][0]+L[k][1]*r.f()+L[k][2]*r.f(), w=lp-p; float d2=dot(w,w),dl=std::sqrt(d2); w=w*(1/dl); float nl=dot(n,w); if(nl<=0)continue; float tt=dl-.05f; if(trace(p,w,tt,true)>=0)continue; V hv=norm(w-d); float a=m.rough*m.rough,nh=std::max(0.f,dot(n,hv)),dd=nh*nh*(a*a-1)+1; float sp=fr*a*a/(3.14159f*dd*dd)*.25f; col=col+thr*Lc[k]*(m.col*(1/3.14159f)+V{sp,sp,sp})*(nl*2600/d2); }
+     if(r.f()<.5f*(fr>.02f)){ V rf=d-n*(2*dot(n,d)); V j{r.f()*2-1,r.f()*2-1,r.f()*2-1}; d=norm(rf+j*(m.rough*m.rough*1.2f)); if(dot(d,n)<=0)d=rf; thr=thr*(fr*2); spec=true; }
+     else { float u=r.f()*6.28318f,z=r.f()*2-1,rr=std::sqrt(1-z*z); d=norm(n+V{rr*std::cos(u),rr*std::sin(u),z}*.999f); thr=thr*m.col*(fr>.02f?2.f*(1-fr):1.f); spec=false; }
+     o=p; if(thr.x+thr.y+thr.z<.004f)break; }
+    float mx=std::max(col.x,std::max(col.y,col.z)); if(mx>6)col=col*(6/mx); sum=sum+col; }
+   sum=sum*(1.f/spp); al/=spp; auto tm=[&](float v){ v*=1.05f; v=v*(2.51f*v+.03f)/(v*(2.43f*v+.59f)+.14f); return (uint8_t)std::lround(255*std::pow(std::clamp(v,0.f,1.f),1/2.2f)); }; size_t k=(size_t)(y*W+x)*4; float inv=al>0?1/al:0; img[k]=tm(sum.x*inv);img[k+1]=tm(sum.y*inv);img[k+2]=tm(sum.z*inv);img[k+3]=(uint8_t)std::lround(al*255); ids[(size_t)(y*W+x)]=(uint8_t)id0; }
+  std::ofstream(dir+"/key"+std::to_string(ver)+".raw",std::ios::binary).write((char*)img.data(),(long)img.size()); std::ofstream(dir+"/id"+std::to_string(ver)+".raw",std::ios::binary).write((char*)ids.data(),(long)ids.size()); }
+ printf("%d %d\n",W,H); }

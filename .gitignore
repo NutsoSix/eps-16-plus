@@ -1,0 +1,9 @@
+/build/
+/_tools/JUCE/
+/out/
+__pycache__/
+*.user
+.vs/
+*.bin
+*.u27
+*.u28
